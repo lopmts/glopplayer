@@ -13,8 +13,7 @@ dependencies:
   # Reprodução de áudio
   just_audio: ^0.10.6
   # API completa de sessão de mídia em segundo plano — permite escolher
-  # exatamente quais botões aparecem na notificação (aqui usamos só
-  # pause/play + próxima, sem "stop" e sem "anterior")
+  # exatamente quais botões aparecem na notificação de reprodução.
   audio_service: ^0.18.17
   # Configuração da sessão de áudio (foco de áudio, etc)
   audio_session: ^0.2.4
