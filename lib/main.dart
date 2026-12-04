@@ -49,6 +49,7 @@ Future<void> main() async {
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'com.glopplayer.channel.audio',
       androidNotificationChannelName: 'Reprodução de músicas Local',
+      androidNotificationIcon: 'drawable/ic_notification',
       androidNotificationOngoing: true,
       androidStopForegroundOnPause: true,
     ),
@@ -101,6 +102,8 @@ class _MyAppState extends State<MyApp> {
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
 
   StreamSubscription<Uri?>? _widgetSubscription;
+  VoidCallback? _notificationFavoriteListener;
+  FavoritesController? _notificationFavoritesController;
 
   @override
   void initState() {
@@ -130,6 +133,11 @@ class _MyAppState extends State<MyApp> {
   @override
   void dispose() {
     _widgetSubscription?.cancel();
+    final listener = _notificationFavoriteListener;
+    if (listener != null) {
+      _notificationFavoritesController?.removeListener(listener);
+      playerController.removeListener(listener);
+    }
     super.dispose();
   }
 
@@ -166,7 +174,38 @@ class _MyAppState extends State<MyApp> {
         ),
         ChangeNotifierProvider(create: (_) => ThemeProvider()),
         ChangeNotifierProvider(create: (_) => LibraryController()),
-        ChangeNotifierProvider(create: (_) => FavoritesController()),
+        ChangeNotifierProvider<FavoritesController>(
+          lazy: false,
+          create: (_) {
+            final favorites = FavoritesController();
+            void updateFavoriteState() {
+              final song = playerController.currentSong;
+              audioHandler.updateNotificationFavorite(
+                song != null && favorites.isFavorite(song.id),
+              );
+            }
+
+            favorites.addListener(updateFavoriteState);
+            playerController.addListener(updateFavoriteState);
+            _notificationFavoriteListener = updateFavoriteState;
+            _notificationFavoritesController = favorites;
+            audioHandler.configureNotification(
+              toggleFavorite: (item) async {
+                for (final song in playerController.playlist) {
+                  final songId = song.data.isEmpty
+                      ? song.uri ?? ''
+                      : song.data.startsWith('content://')
+                          ? song.data
+                          : Uri.file(song.data).toString();
+                  if (songId == item.id) return favorites.toggle(song);
+                }
+                return false;
+              },
+            );
+            updateFavoriteState();
+            return favorites;
+          },
+        ),
         ChangeNotifierProvider(
           create: (_) => AdditionalSettingsService()..load(),
         ),
