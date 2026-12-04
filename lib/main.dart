@@ -6,6 +6,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
 import 'package:glopplayer/controllers/favorites_controller.dart';
 import 'package:glopplayer/controllers/library_controller.dart';
+import 'package:glopplayer/db/player_style_store_db.dart';
 import 'package:glopplayer/provider/playlist_provider.dart';
 import 'package:glopplayer/provider/theme_provider.dart';
 import 'package:glopplayer/screens/pages/additional_settings_screen.dart';
@@ -41,6 +42,7 @@ Future<void> _handleExternalAudioUri(String uri) async {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await PlayerStyleStore.instance.init();
 
   audioHandler = await AudioService.init(
     builder: () => MyAudioHandler(),

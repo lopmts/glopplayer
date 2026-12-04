@@ -1,33 +1,57 @@
 import 'dart:async';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:glopplayer/services/lyrics_service.dart';
-import 'package:glopplayer/widgets/speed_Button_player.dart';
-import 'package:glopplayer/services/lyrics_song.dart';
 import 'package:glopplayer/controllers/favorites_controller.dart';
+import 'package:glopplayer/db/player_style_store_db.dart';
+import 'package:glopplayer/services/lyrics_service.dart';
+import 'package:glopplayer/services/lyrics_song.dart';
+import 'package:glopplayer/widgets/speed_Button_player.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:on_audio_query/on_audio_query.dart';
 import 'package:palette_generator/palette_generator.dart';
 import 'package:provider/provider.dart';
 
-import '../../widgets/add_to_playlist_dialog.dart';
 import '../../controllers/player_controller.dart';
 import '../../utils/format_utils.dart';
+import '../../widgets/add_to_playlist_dialog.dart';
 import '../../widgets/artwork_thumbnail.dart';
 
-/// Tela "Tocando Agora", com visual inspirado no player do Spotify:
-/// - fundo em gradiente que se adapta à cor dominante da capa do álbum
-/// - botão de play grande e centralizado
-/// - preview de letra fixo na parte inferior
-class PlayerScreen extends StatefulWidget {
-  /// Callback opcional pra excluir a música atual. Se não for passado,
-  /// mostra um aviso de "ainda não implementado", igual à lista.
-  final Future<void> Function(SongModel song)? onDeleteSong;
+/// Os 4 visuais do player. Cada música cai num deles automaticamente
+/// (id % 4) e o usuário pode trocar no botão de paleta.
 
-  /// Fonte de letra opcional. Plugue aqui a leitura de metadados embutidos
-  /// (ex: tag ID3 "USLT") ou uma API de letras. Sem isso, mostra
-  /// "Letra não disponível".
+extension on PlayerStyle {
+  String get label => switch (this) {
+        PlayerStyle.vinyl => 'VINIL',
+        PlayerStyle.glass => 'VIDRO',
+        PlayerStyle.neon => 'NEON',
+        PlayerStyle.wave => 'ONDA',
+      };
+
+  Color get fallbackAccent => switch (this) {
+        PlayerStyle.vinyl => const Color(0xFFE53935),
+        PlayerStyle.glass => const Color(0xFF8FA8FF),
+        PlayerStyle.neon => const Color(0xFF00E5FF),
+        PlayerStyle.wave => const Color(0xFFFFB300),
+      };
+
+  Color get fallbackBg => switch (this) {
+        PlayerStyle.vinyl => const Color(0xFF3A1210),
+        PlayerStyle.glass => const Color(0xFF1B2A4A),
+        PlayerStyle.neon => const Color(0xFF001E26),
+        PlayerStyle.wave => const Color(0xFF3B1F5C),
+      };
+}
+
+/// Tela "Tocando Agora" com visual diferente por música:
+/// - vinil girando com anel de progresso circular
+/// - vidro: fundo desfocado da capa + cartão arredondado
+/// - neon: anel pontilhado com brilho
+/// - onda: capa empilhada + forma de onda clicável
+class PlayerScreen extends StatefulWidget {
+  final Future<void> Function(SongModel song)? onDeleteSong;
   final Future<String?> Function(SongModel song)? lyricsFetcher;
 
   const PlayerScreen({
@@ -37,26 +61,131 @@ class PlayerScreen extends StatefulWidget {
   });
 
   @override
-  State<PlayerScreen> createState() => _PlayerScreenState();
+  State<PlayerScreen> createState() => _StyledPlayerScreenState();
 }
 
-class _PlayerScreenState extends State<PlayerScreen> {
-  double? _dismissDragStartY;
-  double _dismissDragDistance = 0;
-  // --- Loop A-B
+class _StyledPlayerScreenState extends State<PlayerScreen>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _spin;
+
+  // Loop A-B
   Duration? _pointA;
   Duration? _pointB;
   StreamSubscription<Duration>? _abSub;
 
-  // --- Cor de fundo extraída da capa
-  int? _paletteSongId;
+  PlayerStyle _styleFor(SongModel song) => _store.resolve(song.id);
+
+  // Capa / paleta da música atual
+  int? _loadedSongId;
+  Uint8List? _artBytes;
   Color? _bgColor;
   Color? _accentColor;
 
+  // Estilo escolhido manualmente (senão usa id % 4)
+  final _store = PlayerStyleStore.instance;
+
+  // Cache da forma de onda
+  int? _barsId;
+  List<double> _bars = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _spin =
+        AnimationController(vsync: this, duration: const Duration(seconds: 14));
+    _store.addListener(_onStyleChanged);
+    _store.init(); // idempotente
+  }
+
+  void _onStyleChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _store.removeListener(_onStyleChanged);
     _abSub?.cancel();
+    _spin.dispose();
     super.dispose();
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  Color _boost(Color c) {
+    final h = HSLColor.fromColor(c);
+    return h
+        .withSaturation(h.saturation.clamp(0.55, 1.0).toDouble())
+        .withLightness(h.lightness.clamp(0.5, 0.68).toDouble())
+        .toColor();
+  }
+
+  List<double> _barsFor(int id) {
+    if (_barsId == id) return _bars;
+    final r = math.Random(id);
+    _bars = List.generate(48, (i) {
+      final envelope = 0.55 + 0.45 * math.sin(math.pi * i / 47);
+      return (0.2 + r.nextDouble() * 0.8) * envelope;
+    });
+    _barsId = id;
+    return _bars;
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  void _syncSpin(bool playing) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (playing && !_spin.isAnimating) {
+        _spin.repeat();
+      } else if (!playing && _spin.isAnimating) {
+        _spin.stop();
+      }
+    });
+  }
+
+  Future<void> _loadSong(SongModel song) async {
+    if (_loadedSongId == song.id) return;
+    _loadedSongId = song.id;
+
+    // Troca de música: zera o loop A-B
+    _abSub?.cancel();
+    _abSub = null;
+    _pointA = null;
+    _pointB = null;
+
+    Uint8List? bytes;
+    try {
+      bytes = await ArtworkThumbnail.fetchBytes(song.id, ArtworkType.AUDIO);
+    } catch (_) {}
+    if (!mounted || _loadedSongId != song.id) return;
+
+    Color? bg;
+    Color? accent;
+    if (bytes != null) {
+      try {
+        final palette = await PaletteGenerator.fromImageProvider(
+          MemoryImage(bytes),
+          size: const Size(100, 100),
+          maximumColorCount: 16,
+        );
+        bg = palette.darkMutedColor?.color ??
+            palette.dominantColor?.color ??
+            palette.darkVibrantColor?.color;
+        accent = palette.vibrantColor?.color ??
+            palette.lightVibrantColor?.color ??
+            palette.dominantColor?.color;
+      } catch (_) {}
+    }
+    if (!mounted || _loadedSongId != song.id) return;
+    setState(() {
+      _artBytes = bytes;
+      _bgColor = bg;
+      _accentColor = accent;
+    });
   }
 
   void _handleAbTap(PlayerController controller) {
@@ -66,7 +195,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       } else if (_pointB == null) {
         _pointB = controller.player.position;
         if (_pointB! <= _pointA!) {
-          // B antes de A não faz sentido, ignora e mantém só A
           _pointB = null;
           return;
         }
@@ -77,7 +205,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
           }
         });
       } else {
-        // já tinha A e B ativos -> reseta
         _abSub?.cancel();
         _abSub = null;
         _pointA = null;
@@ -92,20 +219,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return 'A-B ●';
   }
 
-  String _formatDuration(Duration d) {
-    final minutes = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final seconds = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$minutes:$seconds';
+  void _skip(PlayerController c, int seconds) {
+    final dur = c.player.duration ?? Duration.zero;
+    var t = c.player.position + Duration(seconds: seconds);
+    if (t < Duration.zero) t = Duration.zero;
+    if (dur > Duration.zero && t > dur) t = dur;
+    c.seek(t);
   }
 
-  // NOVO — favoritar/desfavoritar a música atual. O ícone já reflete o
-  // estado atual via Consumer<FavoritesController> no build(); aqui só
-  // disparamos o toggle e mostramos um feedback rápido.
   Future<void> _toggleFavorite(SongModel song) async {
     final favorites = context.read<FavoritesController?>();
     if (favorites == null) return;
     final isNowFavorite = await favorites.toggle(song);
-
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -117,51 +242,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  /// Extrai a cor dominante/vibrante da capa e atualiza o fundo da tela.
-  /// Só reprocessa quando a música muda (evita recalcular a cada rebuild).
-  Future<void> _updatePalette(int songId, Uint8List? bytes) async {
-    if (_paletteSongId == songId) return;
-    _paletteSongId = songId;
-
-    if (bytes == null) {
-      if (mounted) {
-        setState(() {
-          _bgColor = null;
-          _accentColor = null;
-        });
-      }
-      return;
-    }
-
-    try {
-      final palette = await PaletteGenerator.fromImageProvider(
-        MemoryImage(bytes),
-        size: const Size(100, 100),
-        maximumColorCount: 16,
-      );
-
-      final dominant = palette.darkMutedColor?.color ??
-          palette.dominantColor?.color ??
-          palette.darkVibrantColor?.color;
-      final vibrant = palette.vibrantColor?.color ??
-          palette.lightVibrantColor?.color ??
-          dominant;
-
-      if (!mounted) return;
-      setState(() {
-        _bgColor = dominant;
-        _accentColor = vibrant;
-      });
-    } catch (_) {
-      // Se a extração falhar, mantém o fallback baseado no tema.
-    }
-  }
+  // ------------------------------------------------------------------ build
 
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<PlayerController>();
     final song = controller.currentSong;
-    final scheme = Theme.of(context).colorScheme;
 
     if (song == null) {
       return const Scaffold(
@@ -169,380 +255,826 @@ class _PlayerScreenState extends State<PlayerScreen> {
       );
     }
 
-    return GestureDetector(
-      onVerticalDragStart: (details) {
-        if (details.globalPosition.dy <= 140) {
-          _dismissDragStartY = details.globalPosition.dy;
-          _dismissDragDistance = 0;
-        } else {
-          _dismissDragStartY = null;
-        }
-      },
-      onVerticalDragUpdate: (details) {
-        if (_dismissDragStartY != null && details.primaryDelta != null) {
-          _dismissDragDistance += details.primaryDelta!;
-        }
-      },
-      onVerticalDragEnd: (details) {
-        final shouldDismiss = _dismissDragStartY != null &&
-            (_dismissDragDistance > 56 || (details.primaryVelocity ?? 0) > 700);
-        _dismissDragStartY = null;
-        _dismissDragDistance = 0;
-        if (shouldDismiss && mounted) {
-          Navigator.of(context).maybePop();
-        }
-      },
-      child: Scaffold(
-        extendBodyBehindAppBar: true,
-        backgroundColor: Colors.black,
-        appBar: AppBar(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          foregroundColor: Colors.white,
-          leading: IconButton(
-            icon: const Icon(Icons.keyboard_arrow_down),
-            onPressed: () => Navigator.of(context).maybePop(),
-          ),
-          title: const Text(
-            'TOCANDO AGORA',
-            style: TextStyle(
-              fontSize: 11,
-              letterSpacing: 0.8,
-              fontWeight: FontWeight.w600,
-              color: Colors.white70,
-            ),
-          ),
-          centerTitle: true,
-          actions: [
-            // NOVO — botão de favoritar. Consumer isolado pra só esse ícone
-            // reconstruir quando o estado de favoritos mudar, sem rebuildar
-            // a tela inteira.
-            Consumer<FavoritesController?>(
-              builder: (context, favorites, _) {
-                final isFavorite = favorites?.isFavorite(song.id) ?? false;
-                return IconButton(
-                  icon: Icon(
-                    isFavorite ? Icons.favorite : Icons.favorite_border,
-                    color: isFavorite ? Colors.redAccent : Colors.white,
+    if (_loadedSongId != song.id) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadSong(song);
+      });
+    }
+
+    final style = _styleFor(song);
+    final bg = _bgColor ?? style.fallbackBg;
+    final raw = _accentColor;
+    final accent = (raw != null && HSLColor.fromColor(raw).saturation > 0.2)
+        ? _boost(raw)
+        : style.fallbackAccent;
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          Positioned.fill(child: _background(style, bg, accent)),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+              child: Column(
+                children: [
+                  _topBar(song, style, accent),
+                  Expanded(
+                    child: Center(
+                      child: LayoutBuilder(
+                        builder: (context, box) {
+                          final size = math.min(box.maxWidth, box.maxHeight);
+                          return _art(style, song, controller, size, accent);
+                        },
+                      ),
+                    ),
                   ),
-                  tooltip: isFavorite ? 'Remover dos favoritos' : 'Favoritar',
-                  onPressed:
-                      favorites == null ? null : () => _toggleFavorite(song),
-                );
-              },
+                  const SizedBox(height: 12),
+                  _titleBlock(song, style, controller, accent),
+                  const SizedBox(height: 8),
+                  _seekBar(style, song, controller, accent),
+                  const SizedBox(height: 8),
+                  _controls(style, controller, accent),
+                  const SizedBox(height: 12),
+                  _secondaryRow(song, style, controller),
+                  const SizedBox(height: 12),
+                  LyricsPreviewBar(
+                    song: song,
+                    lyricsFetcher:
+                        widget.lyricsFetcher ?? LyricsService.instance.fetch,
+                    onTap: () => _showLyricsSheet(context, song),
+                  ),
+                ],
+              ),
             ),
-            IconButton(
-              icon: const Icon(Icons.lyrics_outlined),
-              tooltip: 'Letra',
-              onPressed: () => _showLyricsSheet(context, song),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------- background
+
+  Widget _background(PlayerStyle style, Color bg, Color accent) {
+    switch (style) {
+      case PlayerStyle.vinyl:
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 600),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.6, 1.0],
+              colors: [
+                Color.lerp(bg, Colors.black, 0.15)!,
+                Color.lerp(bg, Colors.black, 0.75)!,
+                Colors.black,
+              ],
             ),
-            IconButton(
-              icon: const Icon(Icons.more_vert),
-              tooltip: 'Mais opções',
-              onPressed: () => _showOptionsSheet(context, song),
-            ),
+          ),
+        );
+      case PlayerStyle.glass:
+        final bytes = _artBytes;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            if (bytes != null)
+              ClipRect(
+                child: Transform.scale(
+                  scale: 1.4,
+                  child: ImageFiltered(
+                    imageFilter: ui.ImageFilter.blur(sigmaX: 45, sigmaY: 45),
+                    child: Image.memory(bytes, fit: BoxFit.cover),
+                  ),
+                ),
+              )
+            else
+              Container(color: bg),
+            Container(color: Colors.black.withOpacity(0.5)),
           ],
+        );
+      case PlayerStyle.neon:
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 600),
+          decoration: BoxDecoration(
+            color: Colors.black,
+            gradient: RadialGradient(
+              center: const Alignment(0, -0.35),
+              radius: 1.0,
+              colors: [accent.withOpacity(0.28), Colors.black],
+            ),
+          ),
+        );
+      case PlayerStyle.wave:
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 600),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                Color.lerp(accent, Colors.black, 0.35)!,
+                Color.lerp(bg, Colors.black, 0.6)!,
+                Colors.black,
+              ],
+            ),
+          ),
+        );
+    }
+  }
+
+  // ---------------------------------------------------------------- top bar
+
+  Widget _topBar(SongModel song, PlayerStyle style, Color accent) {
+    return Row(
+      children: [
+        IconButton(
+          icon: const Icon(Icons.keyboard_arrow_down, color: Colors.white),
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
-        body: FutureBuilder<Uint8List?>(
-          future: ArtworkThumbnail.fetchBytes(song.id, ArtworkType.AUDIO),
-          builder: (context, snapshot) {
-            final artworkData = snapshot.data;
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'TOCANDO AGORA',
+                style: TextStyle(
+                  fontSize: 11,
+                  letterSpacing: 0.8,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white70,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                style.label,
+                style: TextStyle(
+                  fontSize: 10,
+                  letterSpacing: 2.5,
+                  fontWeight: FontWeight.w800,
+                  color: accent,
+                ),
+              ),
+            ],
+          ),
+        ),
+        Consumer<FavoritesController?>(
+          builder: (context, favorites, _) {
+            final isFavorite = favorites?.isFavorite(song.id) ?? false;
+            return IconButton(
+              icon: Icon(
+                isFavorite ? Icons.favorite : Icons.favorite_border,
+                color: isFavorite ? Colors.redAccent : Colors.white,
+              ),
+              tooltip: isFavorite ? 'Remover dos favoritos' : 'Favoritar',
+              onPressed: favorites == null ? null : () => _toggleFavorite(song),
+            );
+          },
+        ),
+        IconButton(
+          icon: const Icon(Icons.more_vert, color: Colors.white),
+          tooltip: 'Mais opções',
+          onPressed: () => _showOptionsSheet(context, song),
+        ),
+      ],
+    );
+  }
 
-            if (snapshot.connectionState == ConnectionState.done) {
-              // Agenda a extração de paleta pro próximo frame, pra não
-              // chamar setState durante o build.
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                _updatePalette(song.id, artworkData);
-              });
-            }
+  // -------------------------------------------------------------------- art
 
-            final bg = _bgColor ?? scheme.primary;
-            final accent = _accentColor ?? scheme.secondary;
+  Widget _artwork(SongModel song, {double radius = 0, bool circle = false}) {
+    final art = SizedBox.expand(
+      child: ArtworkThumbnail(
+        id: song.id,
+        type: ArtworkType.AUDIO,
+        borderRadius: radius,
+      ),
+    );
+    if (circle) return ClipOval(child: art);
+    return ClipRRect(borderRadius: BorderRadius.circular(radius), child: art);
+  }
 
-            return AnimatedContainer(
-              duration: const Duration(milliseconds: 600),
-              curve: Curves.easeOut,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: const [0.0, 0.55, 1.0],
-                  colors: [
-                    Color.lerp(bg, Colors.black, 0.10)!,
-                    Color.lerp(bg, Colors.black, 0.70)!,
-                    Colors.black,
+  Widget _art(PlayerStyle style, SongModel song, PlayerController c,
+      double size, Color accent) {
+    return switch (style) {
+      PlayerStyle.vinyl => _vinylArt(song, c, size, accent),
+      PlayerStyle.glass => _glassArt(song, c, size, accent),
+      PlayerStyle.neon => _neonArt(song, c, size, accent),
+      PlayerStyle.wave => _waveArt(song, c, size, accent),
+    };
+  }
+
+  /// Anel de progresso que também serve de seek (arrastar na borda).
+  Widget _seekRing(PlayerController c, double size, Color accent,
+      {required bool dashed, required Widget child}) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: StreamBuilder<Duration>(
+        stream: c.player.positionStream,
+        builder: (context, snap) {
+          final pos = snap.data ?? Duration.zero;
+          final dur = c.player.duration ?? Duration.zero;
+          final progress = dur.inMilliseconds > 0
+              ? (pos.inMilliseconds / dur.inMilliseconds)
+                  .clamp(0.0, 1.0)
+                  .toDouble()
+              : 0.0;
+
+          void seekAt(Offset p) {
+            if (dur.inMilliseconds <= 0) return;
+            final center = Offset(size / 2, size / 2);
+            final v = p - center;
+            if (v.distance < size * 0.38) return; // só a borda controla
+            var a = math.atan2(v.dy, v.dx) + math.pi / 2;
+            if (a < 0) a += 2 * math.pi;
+            final f = a / (2 * math.pi);
+            c.seek(Duration(milliseconds: (dur.inMilliseconds * f).round()));
+          }
+
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) => seekAt(d.localPosition),
+            onPanUpdate: (d) => seekAt(d.localPosition),
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: CustomPaint(
+                    painter: _RingPainter(
+                      progress: progress,
+                      color: accent,
+                      dashed: dashed,
+                    ),
+                  ),
+                ),
+                Positioned.fill(child: child),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _vinylArt(
+      SongModel song, PlayerController c, double size, Color accent) {
+    final inner = size * 0.85;
+    return StreamBuilder<bool>(
+      stream: c.player.playingStream,
+      builder: (context, snap) {
+        _syncSpin(snap.data ?? false);
+        return _seekRing(
+          c,
+          size,
+          accent,
+          dashed: false,
+          child: Padding(
+            padding: EdgeInsets.all(size * 0.075),
+            child: RotationTransition(
+              turns: _spin,
+              child: SizedBox.expand(
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Positioned.fill(
+                      child: CustomPaint(painter: _VinylPainter()),
+                    ),
+                    SizedBox(
+                      width: inner * 0.4,
+                      height: inner * 0.4,
+                      child: _artwork(song, circle: true),
+                    ),
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: const BoxDecoration(
+                        color: Colors.black,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
                   ],
                 ),
               ),
-              child: SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
-                  child: Column(
-                    children: [
-                      const Spacer(flex: 2),
+            ),
+          ),
+        );
+      },
+    );
+  }
 
-                      // Capa do álbum
-                      Hero(
-                        tag: 'artwork-${song.id}',
-                        child: AspectRatio(
-                          aspectRatio: 1,
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: ArtworkThumbnail(
-                              id: song.id,
-                              type: ArtworkType.AUDIO,
-                              borderRadius: 8,
-                            ),
-                          ),
-                        ),
-                      ),
-
-                      const SizedBox(height: 28),
-
-                      // Título + artista
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  song.title,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 21,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  song.artist ?? 'Artista desconhecido',
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 14,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 12),
-
-                      // Barra de progresso
-                      StreamBuilder<Duration>(
-                        stream: controller.player.positionStream,
-                        builder: (context, snapshot) {
-                          final position = snapshot.data ?? Duration.zero;
-                          final duration =
-                              controller.player.duration ?? Duration.zero;
-                          final maxMillis = duration.inMilliseconds > 0
-                              ? duration.inMilliseconds.toDouble()
-                              : 1.0;
-                          final value = position.inMilliseconds
-                              .clamp(0, maxMillis.toInt())
-                              .toDouble();
-
-                          return Column(
-                            children: [
-                              SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: 3,
-                                  activeTrackColor: Colors.white,
-                                  thumbColor: Colors.white,
-                                  inactiveTrackColor: Colors.white24,
-                                  overlayShape: SliderComponentShape.noOverlay,
-                                  thumbShape: const RoundSliderThumbShape(
-                                    enabledThumbRadius: 5,
-                                  ),
-                                ),
-                                child: Slider(
-                                  value: value,
-                                  max: maxMillis,
-                                  onChanged: (v) => controller
-                                      .seek(Duration(milliseconds: v.toInt())),
-                                ),
-                              ),
-                              Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 4),
-                                child: Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Text(
-                                      _formatDuration(position),
-                                      style: const TextStyle(
-                                          color: Colors.white60, fontSize: 12),
-                                    ),
-                                    Text(
-                                      _formatDuration(duration),
-                                      style: const TextStyle(
-                                          color: Colors.white60, fontSize: 12),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-
-                      const SizedBox(height: 4),
-
-                      // Controles principais
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          StreamBuilder<bool>(
-                            stream: controller.player.shuffleModeEnabledStream,
-                            builder: (context, snapshot) {
-                              final enabled = snapshot.data ?? false;
-                              return IconButton(
-                                iconSize: 22,
-                                tooltip: 'Aleatório',
-                                icon: Icon(Icons.shuffle,
-                                    color: enabled ? accent : Colors.white70),
-                                onPressed: () => controller.player
-                                    .setShuffleModeEnabled(!enabled),
-                              );
-                            },
-                          ),
-                          IconButton(
-                            iconSize: 34,
-                            icon: const Icon(Icons.skip_previous,
-                                color: Colors.white),
-                            onPressed: controller.previous,
-                          ),
-                          StreamBuilder<PlayerState>(
-                            stream: controller.player.playerStateStream,
-                            builder: (context, snapshot) {
-                              final playing = snapshot.data?.playing ?? false;
-                              final processingState =
-                                  snapshot.data?.processingState;
-
-                              if (processingState == ProcessingState.loading ||
-                                  processingState ==
-                                      ProcessingState.buffering) {
-                                return const SizedBox(
-                                  width: 56,
-                                  height: 56,
-                                  child: Padding(
-                                    padding: EdgeInsets.all(14.0),
-                                    child: CircularProgressIndicator(
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                );
-                              }
-
-                              return Container(
-                                width: 56,
-                                height: 56,
-                                decoration: const BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: Colors.white,
-                                ),
-                                child: IconButton(
-                                  iconSize: 32,
-                                  icon: Icon(
-                                    playing
-                                        ? Icons.pause_rounded
-                                        : Icons.play_arrow_rounded,
-                                    color: Colors.black,
-                                  ),
-                                  onPressed: controller.playPause,
-                                ),
-                              );
-                            },
-                          ),
-                          IconButton(
-                            iconSize: 34,
-                            icon: const Icon(Icons.skip_next,
-                                color: Colors.white),
-                            onPressed: controller.next,
-                          ),
-                          StreamBuilder<LoopMode>(
-                            stream: controller.player.loopModeStream,
-                            builder: (context, snapshot) {
-                              final mode = snapshot.data ?? LoopMode.off;
-                              final icon = mode == LoopMode.one
-                                  ? Icons.repeat_one
-                                  : Icons.repeat;
-                              final active = mode != LoopMode.off;
-                              return IconButton(
-                                iconSize: 22,
-                                tooltip: 'Repetir',
-                                icon: Icon(icon,
-                                    color: active ? accent : Colors.white70),
-                                onPressed: () {
-                                  final next = switch (mode) {
-                                    LoopMode.off => LoopMode.all,
-                                    LoopMode.all => LoopMode.one,
-                                    LoopMode.one => LoopMode.off,
-                                  };
-                                  controller.player.setLoopMode(next);
-                                },
-                              );
-                            },
-                          ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 16),
-
-                      // Controles secundários: velocidade e loop A-B
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          SpeedButton(controller: controller),
-                          const SizedBox(width: 16),
-                          PillButton(
-                            label: _abLabel,
-                            active: _pointA != null,
-                            icon: Icons.repeat_on_outlined,
-                            onTap: () => _handleAbTap(controller),
-                            onLongPress: _pointA == null
-                                ? null
-                                : () {
-                                    setState(() {
-                                      _abSub?.cancel();
-                                      _abSub = null;
-                                      _pointA = null;
-                                      _pointB = null;
-                                    });
-                                  },
-                          ),
-                        ],
-                      ),
-
-                      const Spacer(flex: 3),
-
-                      // Preview da letra, estilo "pill" fixo embaixo
-                      LyricsPreviewBar(
-                        song: song,
-                        lyricsFetcher: widget.lyricsFetcher ??
-                            LyricsService.instance.fetch,
-                        onTap: () => _showLyricsSheet(context, song),
-                      ),
-                    ],
-                  ),
-                ),
+  Widget _neonArt(
+      SongModel song, PlayerController c, double size, Color accent) {
+    return _seekRing(
+      c,
+      size,
+      accent,
+      dashed: true,
+      child: Padding(
+        padding: EdgeInsets.all(size * 0.1),
+        child: Container(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: accent.withOpacity(0.45),
+                blurRadius: 40,
+                spreadRadius: 2,
               ),
-            );
-          },
+            ],
+          ),
+          child: _artwork(song, circle: true),
         ),
       ),
     );
   }
 
-  // --- Letra
+  Widget _glassArt(
+      SongModel song, PlayerController c, double size, Color accent) {
+    return StreamBuilder<bool>(
+      stream: c.player.playingStream,
+      builder: (context, snap) {
+        final playing = snap.data ?? false;
+        return AnimatedScale(
+          scale: playing ? 1.0 : 0.9,
+          duration: const Duration(milliseconds: 350),
+          curve: Curves.easeOutBack,
+          child: Container(
+            width: size * 0.92,
+            height: size * 0.92,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(32),
+              border: Border.all(color: Colors.white24, width: 1.5),
+              boxShadow: [
+                BoxShadow(
+                  color: accent.withOpacity(0.35),
+                  blurRadius: 50,
+                  offset: const Offset(0, 24),
+                ),
+              ],
+            ),
+            child: _artwork(song, radius: 32),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _waveArt(
+      SongModel song, PlayerController c, double size, Color accent) {
+    final s = size * 0.86;
+    return StreamBuilder<bool>(
+      stream: c.player.playingStream,
+      builder: (context, snap) {
+        final playing = snap.data ?? false;
+        return SizedBox(
+          width: s,
+          height: s,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: Transform.rotate(
+                  angle: -0.07,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: accent.withOpacity(0.35),
+                      borderRadius: BorderRadius.circular(28),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: Transform.rotate(
+                  angle: 0.04,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: Colors.white.withOpacity(0.08),
+                      borderRadius: BorderRadius.circular(28),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: AnimatedScale(
+                  scale: playing ? 1.0 : 0.94,
+                  duration: const Duration(milliseconds: 300),
+                  child: _artwork(song, radius: 24),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  // ------------------------------------------------------------ title/seek
+
+  Widget _titleBlock(
+      SongModel song, PlayerStyle style, PlayerController c, Color accent) {
+    final centered = style == PlayerStyle.vinyl || style == PlayerStyle.neon;
+    final isWave = style == PlayerStyle.wave;
+    final isNeon = style == PlayerStyle.neon;
+    final align = centered ? TextAlign.center : TextAlign.start;
+
+    return Column(
+      crossAxisAlignment:
+          centered ? CrossAxisAlignment.center : CrossAxisAlignment.start,
+      children: [
+        Align(
+          alignment: centered ? Alignment.center : Alignment.centerLeft,
+          child: Text(
+            song.title,
+            textAlign: align,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: isWave ? 26 : 21,
+              fontWeight: isWave ? FontWeight.w900 : FontWeight.bold,
+              letterSpacing: isNeon ? 1.2 : 0,
+              shadows: isNeon ? [Shadow(color: accent, blurRadius: 14)] : null,
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Align(
+          alignment: centered ? Alignment.center : Alignment.centerLeft,
+          child: Text(
+            song.artist ?? 'Artista desconhecido',
+            textAlign: align,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white70, fontSize: 14),
+          ),
+        ),
+        if (centered) ...[
+          const SizedBox(height: 6),
+          StreamBuilder<Duration>(
+            stream: c.player.positionStream,
+            builder: (context, snap) {
+              final pos = snap.data ?? Duration.zero;
+              final dur = c.player.duration ?? Duration.zero;
+              return Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: _fmt(pos),
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                    TextSpan(
+                      text: ' / ${_fmt(dur)}',
+                      style: const TextStyle(color: Colors.white54),
+                    ),
+                  ],
+                ),
+                style: const TextStyle(fontSize: 13),
+              );
+            },
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _seekBar(
+      PlayerStyle style, SongModel song, PlayerController c, Color accent) {
+    if (style == PlayerStyle.vinyl || style == PlayerStyle.neon) {
+      return const SizedBox.shrink(); // esses usam o anel
+    }
+    return StreamBuilder<Duration>(
+      stream: c.player.positionStream,
+      builder: (context, snap) {
+        final pos = snap.data ?? Duration.zero;
+        final dur = c.player.duration ?? Duration.zero;
+        final maxMs =
+            dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
+        final value = pos.inMilliseconds.clamp(0, maxMs.toInt()).toDouble();
+
+        Widget bar;
+        if (style == PlayerStyle.glass) {
+          bar = SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 3,
+              activeTrackColor: accent,
+              thumbColor: Colors.white,
+              inactiveTrackColor: Colors.white24,
+              overlayShape: SliderComponentShape.noOverlay,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+            ),
+            child: Slider(
+              value: value,
+              max: maxMs,
+              onChanged: (v) => c.seek(Duration(milliseconds: v.toInt())),
+            ),
+          );
+        } else {
+          bar = SizedBox(
+            height: 56,
+            child: LayoutBuilder(
+              builder: (context, box) {
+                void seekAt(double dx) {
+                  if (dur.inMilliseconds <= 0) return;
+                  final f = (dx / box.maxWidth).clamp(0.0, 1.0).toDouble();
+                  c.seek(
+                      Duration(milliseconds: (dur.inMilliseconds * f).round()));
+                }
+
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (d) => seekAt(d.localPosition.dx),
+                  onHorizontalDragUpdate: (d) => seekAt(d.localPosition.dx),
+                  child: CustomPaint(
+                    size: Size(box.maxWidth, 56),
+                    painter: _WavePainter(
+                      bars: _barsFor(song.id),
+                      progress: value / maxMs,
+                      color: accent,
+                    ),
+                  ),
+                );
+              },
+            ),
+          );
+        }
+
+        return Column(
+          children: [
+            bar,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(_fmt(pos),
+                      style:
+                          const TextStyle(color: Colors.white60, fontSize: 12)),
+                  Text(_fmt(dur),
+                      style:
+                          const TextStyle(color: Colors.white60, fontSize: 12)),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  // --------------------------------------------------------------- controls
+
+  Widget _playButton(PlayerStyle style, PlayerController c, Color accent) {
+    return StreamBuilder<PlayerState>(
+      stream: c.player.playerStateStream,
+      builder: (context, snap) {
+        final playing = snap.data?.playing ?? false;
+        final ps = snap.data?.processingState;
+        final loading =
+            ps == ProcessingState.loading || ps == ProcessingState.buffering;
+
+        final isWave = style == PlayerStyle.wave;
+        final isCircle =
+            style == PlayerStyle.vinyl || style == PlayerStyle.neon;
+        final w = isWave ? 112.0 : 68.0;
+        const h = 68.0;
+
+        Color fill;
+        Color iconColor;
+        BoxBorder? border;
+        List<BoxShadow>? shadow;
+        double radius = 26;
+
+        switch (style) {
+          case PlayerStyle.vinyl:
+            fill = accent;
+            iconColor = Colors.white;
+            shadow = [
+              BoxShadow(color: accent.withOpacity(0.4), blurRadius: 24),
+            ];
+            break;
+          case PlayerStyle.glass:
+            fill = Colors.white.withOpacity(0.16);
+            iconColor = Colors.white;
+            border = Border.all(color: Colors.white30, width: 1.2);
+            radius = 26;
+            break;
+          case PlayerStyle.neon:
+            fill = Colors.transparent;
+            iconColor = accent;
+            border = Border.all(color: accent, width: 2);
+            shadow = [
+              BoxShadow(
+                  color: accent.withOpacity(0.6),
+                  blurRadius: 22,
+                  spreadRadius: 1),
+            ];
+            break;
+          case PlayerStyle.wave:
+            fill = Colors.white;
+            iconColor = Colors.black;
+            radius = 34;
+            break;
+        }
+
+        return GestureDetector(
+          onTap: loading ? null : c.playPause,
+          child: Container(
+            width: w,
+            height: h,
+            decoration: BoxDecoration(
+              color: fill,
+              shape: isCircle ? BoxShape.circle : BoxShape.rectangle,
+              borderRadius: isCircle ? null : BorderRadius.circular(radius),
+              border: border,
+              boxShadow: shadow,
+            ),
+            child: Center(
+              child: loading
+                  ? SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        color: iconColor,
+                      ),
+                    )
+                  : Icon(
+                      playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      size: 38,
+                      color: iconColor,
+                    ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _controls(PlayerStyle style, PlayerController c, Color accent) {
+    final rounded = style == PlayerStyle.glass || style == PlayerStyle.wave;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        StreamBuilder<bool>(
+          stream: c.player.shuffleModeEnabledStream,
+          builder: (context, snap) {
+            final enabled = snap.data ?? false;
+            return IconButton(
+              iconSize: 22,
+              tooltip: 'Aleatório',
+              icon:
+                  Icon(Icons.shuffle, color: enabled ? accent : Colors.white70),
+              onPressed: () => c.player.setShuffleModeEnabled(!enabled),
+            );
+          },
+        ),
+        IconButton(
+          iconSize: 36,
+          icon: Icon(
+              rounded ? Icons.skip_previous_rounded : Icons.skip_previous,
+              color: Colors.white),
+          onPressed: c.previous,
+        ),
+        _playButton(style, c, accent),
+        IconButton(
+          iconSize: 36,
+          icon: Icon(rounded ? Icons.skip_next_rounded : Icons.skip_next,
+              color: Colors.white),
+          onPressed: c.next,
+        ),
+        StreamBuilder<LoopMode>(
+          stream: c.player.loopModeStream,
+          builder: (context, snap) {
+            final mode = snap.data ?? LoopMode.off;
+            final icon = mode == LoopMode.one ? Icons.repeat_one : Icons.repeat;
+            final active = mode != LoopMode.off;
+            return IconButton(
+              iconSize: 22,
+              tooltip: 'Repetir',
+              icon: Icon(icon, color: active ? accent : Colors.white70),
+              onPressed: () {
+                final next = switch (mode) {
+                  LoopMode.off => LoopMode.all,
+                  LoopMode.all => LoopMode.one,
+                  LoopMode.one => LoopMode.off,
+                };
+                c.player.setLoopMode(next);
+              },
+            );
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _secondaryRow(SongModel song, PlayerStyle style, PlayerController c) {
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 10,
+      runSpacing: 6,
+      children: [
+        IconButton(
+          tooltip: 'Voltar 10s',
+          icon: const Icon(Icons.replay_10, color: Colors.white70),
+          onPressed: () => _skip(c, -10),
+        ),
+        SpeedButton(controller: c),
+        PillButton(
+          label: _abLabel,
+          active: _pointA != null,
+          icon: Icons.repeat_on_outlined,
+          onTap: () => _handleAbTap(c),
+          onLongPress: _pointA == null
+              ? null
+              : () {
+                  setState(() {
+                    _abSub?.cancel();
+                    _abSub = null;
+                    _pointA = null;
+                    _pointB = null;
+                  });
+                },
+        ),
+        IconButton(
+          tooltip: 'Avançar 10s',
+          icon: const Icon(Icons.forward_10, color: Colors.white70),
+          onPressed: () => _skip(c, 10),
+        ),
+        IconButton(
+          tooltip: 'Trocar estilo',
+          icon: const Icon(Icons.palette_outlined, color: Colors.white70),
+          onPressed: () => _showStylePicker(context, song),
+        ),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------------ sheets
+
+  void _showStylePicker(BuildContext context, SongModel song) {
+    showModalBottomSheet(
+      context: context,
+      builder: (sheetContext) => ListenableBuilder(
+        listenable: _store,
+        builder: (context, _) {
+          final current = _store.resolve(song.id);
+          return SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('Estilo do player',
+                      style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                for (final s in PlayerStyle.values)
+                  ListTile(
+                    leading: CircleAvatar(
+                        radius: 10, backgroundColor: s.fallbackAccent),
+                    title: Text(s.label),
+                    trailing: current == s ? const Icon(Icons.check) : null,
+                    onTap: () {
+                      _store.setSongStyle(song.id, s);
+                      Navigator.pop(sheetContext);
+                    },
+                  ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.library_music_outlined),
+                  title: const Text('Usar em todas as músicas'),
+                  subtitle: const Text('Vale para músicas sem escolha própria'),
+                  onTap: () {
+                    _store.setDefaultStyle(current);
+                    Navigator.pop(sheetContext);
+                  },
+                ),
+                if (_store.hasSongStyle(song.id))
+                  ListTile(
+                    leading: const Icon(Icons.restart_alt),
+                    title: const Text('Voltar ao padrão nesta música'),
+                    onTap: () {
+                      _store.clearSongStyle(song.id);
+                      Navigator.pop(sheetContext);
+                    },
+                  ),
+                if (_store.defaultStyle != null)
+                  ListTile(
+                    leading: const Icon(Icons.auto_awesome),
+                    title: const Text('Remover estilo padrão (automático)'),
+                    onTap: () {
+                      _store.setDefaultStyle(null);
+                      Navigator.pop(sheetContext);
+                    },
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   void _showLyricsSheet(BuildContext context, SongModel song) {
     final theme = Theme.of(context);
     final transparentUi = theme.bottomSheetTheme.modalBackgroundColor != null;
@@ -567,7 +1099,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
-  // --- Menu de opções
   void _showOptionsSheet(BuildContext context, SongModel song) {
     showModalBottomSheet(
       context: context,
@@ -575,6 +1106,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ListTile(
+              leading: const Icon(Icons.lyrics_outlined),
+              title: const Text('Letra'),
+              onTap: () {
+                Navigator.pop(sheetContext);
+                _showLyricsSheet(context, song);
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.playlist_add),
               title: const Text('Adicionar à playlist'),
@@ -681,4 +1220,173 @@ class _PlayerScreenState extends State<PlayerScreen> {
       Navigator.of(context).pop();
     }
   }
+}
+
+// ============================================================== painters
+
+/// Anel de progresso: sólido com "bolinha" (vinil) ou pontilhado com brilho (neon).
+class _RingPainter extends CustomPainter {
+  _RingPainter({
+    required this.progress,
+    required this.color,
+    required this.dashed,
+  });
+
+  final double progress;
+  final Color color;
+  final bool dashed;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+
+    if (dashed) {
+      const n = 96;
+      final outer = size.width / 2 - 4;
+      final inner = outer - 12;
+      final glow = Paint()
+        ..color = color
+        ..strokeWidth = 4
+        ..strokeCap = StrokeCap.round
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5);
+      final active = Paint()
+        ..color = color
+        ..strokeWidth = 3
+        ..strokeCap = StrokeCap.round;
+      final track = Paint()
+        ..color = Colors.white.withOpacity(0.16)
+        ..strokeWidth = 3
+        ..strokeCap = StrokeCap.round;
+
+      for (var i = 0; i < n; i++) {
+        final a = -math.pi / 2 + 2 * math.pi * i / n;
+        final dir = Offset(math.cos(a), math.sin(a));
+        final p1 = center + dir * inner;
+        final p2 = center + dir * outer;
+        if (i / n < progress) {
+          canvas.drawLine(p1, p2, glow);
+          canvas.drawLine(p1, p2, active);
+        } else {
+          canvas.drawLine(p1, p2, track);
+        }
+      }
+    } else {
+      final radius = size.width / 2 - 10;
+      final rect = Rect.fromCircle(center: center, radius: radius);
+
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 5
+          ..color = Colors.white.withOpacity(0.14),
+      );
+      canvas.drawArc(
+        rect,
+        -math.pi / 2,
+        2 * math.pi * progress,
+        false,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 5
+          ..strokeCap = StrokeCap.round
+          ..color = color,
+      );
+
+      final a = -math.pi / 2 + 2 * math.pi * progress;
+      canvas.drawCircle(
+        center + Offset(math.cos(a), math.sin(a)) * radius,
+        8,
+        Paint()..color = Colors.white,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RingPainter old) =>
+      old.progress != progress || old.color != color || old.dashed != dashed;
+}
+
+/// Disco de vinil: fundo preto, sulcos e um brilho em cone.
+class _VinylPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final r = size.width / 2;
+
+    canvas.drawCircle(c, r, Paint()..color = const Color(0xFF0D0D0D));
+
+    final groove = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1
+      ..color = Colors.white.withOpacity(0.06);
+    for (double f = 0.45; f < 0.98; f += 0.03) {
+      canvas.drawCircle(c, r * f, groove);
+    }
+
+    final sheen = Paint()
+      ..shader = SweepGradient(
+        colors: [
+          Colors.transparent,
+          Colors.white.withOpacity(0.10),
+          Colors.transparent,
+          Colors.transparent,
+          Colors.white.withOpacity(0.10),
+          Colors.transparent,
+          Colors.transparent,
+        ],
+        stops: const [0.0, 0.12, 0.25, 0.5, 0.62, 0.75, 1.0],
+      ).createShader(Rect.fromCircle(center: c, radius: r));
+    canvas.drawCircle(c, r, sheen);
+
+    canvas.drawCircle(
+      c,
+      r - 1,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = Colors.white.withOpacity(0.12),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_VinylPainter old) => false;
+}
+
+/// Forma de onda (estilizada, determinística por música) usada como barra de progresso.
+class _WavePainter extends CustomPainter {
+  _WavePainter({
+    required this.bars,
+    required this.progress,
+    required this.color,
+  });
+
+  final List<double> bars;
+  final double progress;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = bars.length;
+    if (n == 0) return;
+    const gap = 3.0;
+    final w = (size.width - gap * (n - 1)) / n;
+    final active = Paint()..color = color;
+    final idle = Paint()..color = Colors.white.withOpacity(0.24);
+
+    for (var i = 0; i < n; i++) {
+      final h = math.max(4.0, bars[i] * size.height);
+      final x = i * (w + gap);
+      final rect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(x, (size.height - h) / 2, w, h),
+        Radius.circular(w / 2),
+      );
+      canvas.drawRRect(rect, i / n < progress ? active : idle);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WavePainter old) =>
+      old.progress != progress || old.color != color || old.bars != bars;
 }
