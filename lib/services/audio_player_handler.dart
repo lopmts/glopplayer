@@ -9,10 +9,16 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:glopplayer/services/metadata_service.dart';
 
+import 'playback_notification.dart';
+
 class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final AudioPlayer _player = AudioPlayer();
   final OnAudioQuery _audioQuery = OnAudioQuery();
   final Map<int, Uri?> _artworkCache = {};
+
+  PlaybackNotification _notification = const PlaybackNotification();
+  Future<bool> Function(MediaItem item)? _toggleNotificationFavorite;
+  bool _savingNotificationFavorite = false;
 
   ConcatenatingAudioSource? _currentSource;
 
@@ -473,11 +479,67 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     if (_player.hasPrevious) await _player.seekToPrevious();
   }
 
+  void configureNotification({
+    required Future<bool> Function(MediaItem item) toggleFavorite,
+  }) {
+    _toggleNotificationFavorite = toggleFavorite;
+    refreshNotificationControls();
+  }
+
+  void updateNotificationFavorite(bool isFavorite) {
+    if (_notification.isFavorite == isFavorite) return;
+    _notification = _notification.withFavorite(isFavorite);
+    refreshNotificationControls();
+  }
+
+  void refreshNotificationControls() {
+    final state = playbackState.value;
+    playbackState.add(
+      state.copyWith(
+        updatePosition: state.position,
+        controls: _notification.controls(playing: state.playing),
+        androidCompactActionIndices: const [0, 1, 2],
+      ),
+    );
+  }
+
   @override
   Future<void> stop() async {
     await _cancelCrossfade(restoreVolume: false);
     await _player.stop();
     await super.stop();
+  }
+
+  @override
+  Future<dynamic> customAction(String name,
+      [Map<String, dynamic>? extras]) async {
+    if (name == PlaybackNotification.favoriteAction) {
+      final item = mediaItem.value;
+      final toggleFavorite = _toggleNotificationFavorite;
+      if (item == null ||
+          toggleFavorite == null ||
+          _savingNotificationFavorite) {
+        return;
+      }
+
+      _savingNotificationFavorite = true;
+      try {
+        final isFavorite = await toggleFavorite(item);
+        final current = mediaItem.value;
+        if (current?.id == item.id &&
+            current?.extras?['source'] == item.extras?['source']) {
+          _notification = _notification.withFavorite(isFavorite);
+          refreshNotificationControls();
+        }
+      } catch (error, stackTrace) {
+        debugPrint(
+            'Falha ao atualizar favorito da notificação: $error\n$stackTrace');
+      } finally {
+        _savingNotificationFavorite = false;
+      }
+      return;
+    }
+    return super.customAction(name, extras);
   }
 
   Future<void> dispose() async {
@@ -491,14 +553,11 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   void _broadcastState(PlaybackEvent event) {
     final playing = _player.playing;
     playbackState.add(playbackState.value.copyWith(
-      controls: [
-        playing ? MediaControl.pause : MediaControl.play,
-        MediaControl.skipToNext,
-      ],
+      controls: _notification.controls(playing: playing),
       systemActions: const {
         MediaAction.seek,
       },
-      androidCompactActionIndices: const [0, 1],
+      androidCompactActionIndices: const [0, 1, 2],
       processingState: const {
         ProcessingState.idle: AudioProcessingState.idle,
         ProcessingState.loading: AudioProcessingState.loading,
